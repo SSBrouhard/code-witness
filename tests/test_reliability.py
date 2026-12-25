@@ -66,6 +66,26 @@ class ReliabilityTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main(["diff", str(old), str(new)]), 1)
 
+    def test_imported_helpers_ignore_stale_bytecode_in_extraction_and_replay(self):
+        self.modules("from helper import value\n    return value")
+        for target in ("legacy", "modern"):
+            helper = self.source / target / "helper.py"
+            helper.write_text('value = "A"\n')
+            py_compile.compile(str(helper), doraise=True,
+                               invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+        old, summary = self.pack("before", require_runtime=True)
+        self.assertEqual(summary["verification"]["status"], "PASS")
+        helper = self.source / "modern/helper.py"
+        stamp = helper.stat().st_mtime_ns
+        helper.write_text('value = "B"\n')
+        os.utime(helper, ns=(stamp, stamp))
+        _, summary = self.pack("after", require_runtime=True)
+        self.assertEqual(summary["verification"]["status"], "FAIL")
+        replay = subprocess.run([sys.executable, str(old / "tests/test_characterization.py")],
+                                capture_output=True, text=True)
+        self.assertEqual(replay.returncode, 1)
+        self.assertIn("modern", replay.stderr)
+
     def test_every_observable_and_fixture_input_is_compared(self):
         old, _ = self.pack("old")
         new = self.root / "new"

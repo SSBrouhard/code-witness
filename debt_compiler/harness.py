@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from typing import Literal, Protocol
 
 from .invariants import check
@@ -211,4 +212,9 @@ if __name__ == "__main__":
 if __name__ == "__main__":
     if len(sys.argv) != 3 or sys.argv[1] != "--worker":
         raise SystemExit("Internal worker: --worker MODULE")
-    print(json.dumps(worker(sys.argv[2], json.load(sys.stdin)), allow_nan=False))
+    # -B alone still reads cached imports. Give target helpers an empty cache
+    # so same-size edits within one timestamp tick cannot replay stale code.
+    with tempfile.TemporaryDirectory() as cache:
+        sys.pycache_prefix = cache
+        sys.dont_write_bytecode = True
+        print(json.dumps(worker(sys.argv[2], json.load(sys.stdin)), allow_nan=False))
