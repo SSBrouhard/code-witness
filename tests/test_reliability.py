@@ -191,6 +191,41 @@ class ReliabilityTests(unittest.TestCase):
         rows = json.loads((pack / "tests/observations.json").read_text())["rows"]
         self.assertEqual(rows[0]["legacy"]["exception"], {"type": "TypeError", "message": "bad input"})
 
+    def assert_runtime_result(self, source, expected):
+        for target in ("legacy", "modern"):
+            (self.source / target / "batch.py").write_text(source)
+        pack, summary = self.pack(require_runtime=True)
+        self.assertEqual(summary["verification"]["status"], "PASS")
+        self.assertEqual(summary["verification"]["completed_cases"], 1)
+        rows = json.loads((pack / "tests/observations.json").read_text())["rows"]
+        self.assertEqual(rows[0]["legacy"]["result"], expected)
+
+    def test_decorated_run_can_supply_a_required_argument(self):
+        self.assert_runtime_result(
+            "from functools import wraps\n"
+            "def inject(fn):\n"
+            "    @wraps(fn)\n"
+            "    def wrapped(case, *, sleep):\n"
+            "        return fn(case, 7, sleep=sleep)\n"
+            "    return wrapped\n"
+            "@inject\n"
+            "def run(case, extra, *, sleep):\n"
+            "    return extra\n", 7)
+
+    @unittest.skipUnless(sys.version_info >= (3, 14), "requires deferred annotations")
+    def test_deferred_annotations_need_no_runtime_import(self):
+        self.assert_runtime_result(
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    from collections.abc import Mapping\n"
+            "def run(case: Mapping, sleep):\n"
+            "    return 8\n", 8)
+
+    def test_last_run_definition_takes_precedence(self):
+        self.assert_runtime_result(
+            "def run(case, extra, sleep):\n    return extra\n"
+            "def run(case, sleep):\n    return 9\n", 9)
+
     def test_missing_required_arguments_are_rejected_before_import(self):
         for args in ("case, extra, *, sleep", "case, sleep, *, extra"):
             with self.subTest(args=args):

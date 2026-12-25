@@ -2,7 +2,6 @@
 import ast
 import contextlib
 import importlib.util
-import inspect
 import io
 import json
 from pathlib import Path
@@ -37,12 +36,13 @@ def worker(module, case):
         exec(compile(Path(module).read_bytes(), str(module), "exec"), target.__dict__)
         if not callable(getattr(target, "run", None)):
             raise RuntimeError("Selected batch.py must define run(case, sleep=...)")
-        # A binding error means the harness could not invoke the implementation.
-        # A TypeError raised by a valid call is observable application behavior.
-        inspect.signature(target.run).bind(case, sleep=None)
         try:
             observation["result"] = target.run(case, sleep=lambda seconds: sleeps.append(seconds))
         except Exception as exc:
+            # A rejected call has no target frame. Inspecting the signature instead
+            # can follow a decorator or evaluate annotations the call never needs.
+            if isinstance(exc, TypeError) and exc.__traceback__.tb_next is None:
+                raise
             observation["exception"] = {"type": type(exc).__name__, "message": str(exc)}
     observation.update(stdout=stdout.getvalue(), stderr=stderr.getvalue(), sleeps=sleeps)
     return observation
@@ -64,7 +64,9 @@ def run_case(module, case, timeout=5):
 
 def has_entrypoint(path):
     """Recognize the synchronous top-level protocol without importing foreign code."""
-    for node in ast.parse(path.read_text()).body:
+    for node in reversed(ast.parse(path.read_text()).body):
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "run":
+            return False
         if isinstance(node, ast.FunctionDef) and node.name == "run":
             args = node.args
             positional = args.posonlyargs + args.args
@@ -73,7 +75,8 @@ def has_entrypoint(path):
                 return False
             required = positional[1:len(positional) - len(args.defaults)]
             required += [arg for arg, default in zip(args.kwonlyargs, args.kw_defaults) if default is None]
-            return all(arg.arg == "sleep" for arg in required)
+            # A decorator may supply additional arguments at call time.
+            return bool(node.decorator_list) or all(arg.arg == "sleep" for arg in required)
     return False
 
 
