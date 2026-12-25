@@ -2,6 +2,7 @@
 import ast
 import contextlib
 import importlib.util
+import inspect
 import io
 import json
 from pathlib import Path
@@ -36,6 +37,9 @@ def worker(module, case):
         exec(compile(Path(module).read_bytes(), str(module), "exec"), target.__dict__)
         if not callable(getattr(target, "run", None)):
             raise RuntimeError("Selected batch.py must define run(case, sleep=...)")
+        # A binding error means the harness could not invoke the implementation.
+        # A TypeError raised by a valid call is observable application behavior.
+        inspect.signature(target.run).bind(case, sleep=None)
         try:
             observation["result"] = target.run(case, sleep=lambda seconds: sleeps.append(seconds))
         except Exception as exc:
@@ -65,7 +69,11 @@ def has_entrypoint(path):
             args = node.args
             positional = args.posonlyargs + args.args
             keyword_names = {arg.arg for arg in args.args + args.kwonlyargs}
-            return bool(positional and positional[0].arg == "case" and "sleep" in keyword_names)
+            if not positional or positional[0].arg != "case" or "sleep" not in keyword_names:
+                return False
+            required = positional[1:len(positional) - len(args.defaults)]
+            required += [arg for arg, default in zip(args.kwonlyargs, args.kw_defaults) if default is None]
+            return all(arg.arg == "sleep" for arg in required)
     return False
 
 

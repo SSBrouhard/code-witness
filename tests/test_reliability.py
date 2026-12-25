@@ -175,6 +175,40 @@ class ReliabilityTests(unittest.TestCase):
         self.assertNotEqual(replay.returncode, 0)
         self.assertNotIn("skipped=", replay.stderr)
 
+    def test_incompatible_run_signatures_cannot_pass_as_matching_exceptions(self):
+        for target in ("legacy", "modern"):
+            (self.source / target / "batch.py").write_text(
+                f'def run(case, extra, *, sleep):\n    return "{target}"\n'
+            )
+        _, summary = self.pack("incompatible", require_runtime=True)
+        self.assertEqual(summary["verification"]["status"], "BLOCKED")
+        self.assertEqual(summary["verification"]["completed_cases"], 0)
+        self.assertEqual(summary["exit_code"], 2)
+
+        self.modules('raise TypeError("bad input")')
+        pack, summary = self.pack("raised", require_runtime=True)
+        self.assertEqual(summary["verification"]["status"], "PASS")
+        rows = json.loads((pack / "tests/observations.json").read_text())["rows"]
+        self.assertEqual(rows[0]["legacy"]["exception"], {"type": "TypeError", "message": "bad input"})
+
+    def test_missing_required_arguments_are_rejected_before_import(self):
+        for args in ("case, extra, *, sleep", "case, sleep, *, extra"):
+            with self.subTest(args=args):
+                module = self.source / "legacy/batch.py"
+                module.write_text("from pathlib import Path\nPath(__file__).with_suffix('.ran').touch()\n"
+                                  f"def run({args}):\n    return 1\n")
+                _, summary = self.pack("static")
+                self.assertEqual(summary["verification"]["status"], "INCONCLUSIVE")
+                self.assertFalse(module.with_suffix(".ran").exists())
+
+    def test_runtime_rebinding_to_an_incompatible_callable_is_blocked(self):
+        (self.source / "modern/batch.py").write_text(
+            "def run(case, sleep):\n    return 1\nrun = lambda case, extra, sleep: 2\n"
+        )
+        _, summary = self.pack(require_runtime=True)
+        self.assertEqual(summary["verification"]["status"], "BLOCKED")
+        self.assertEqual(summary["exit_code"], 2)
+
     def test_mismatch_and_harness_failure_are_distinct(self):
         (self.source / "modern/batch.py").write_text('def run(case, sleep):\n    return "B"\n')
         _, summary = self.pack("mismatch", require_runtime=True)
