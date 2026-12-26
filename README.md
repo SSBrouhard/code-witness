@@ -66,7 +66,9 @@ It writes `/tmp/debt-pack/jev_review.json` by default. This is an advisory exter
 
 ## Runtime convention and limits
 
-Static extraction works for any selected Python files. Runtime characterization requires a selected `batch.py`, a sibling `../fixtures/cases.json`, and a callable `run(case, sleep=...)`. Fixtures are a nonempty JSON list of unique `{"name": "case-name", "input": {...}}` objects. A sibling `../modern/batch.py` is optional. Without fixtures or a recognizable top-level synchronous `run(case, sleep=...)`, extraction still writes every static artifact, dual-run says NOT RUN, generated characterization skips with NOT RUN, and verification is INCONCLUSIVE with exit 0 by default. Missing conventions are detected without importing the target. Multiple runnable slices must be extracted separately.
+Static extraction works for any selected Python files. Runtime characterization requires a selected `batch.py`, a sibling `../fixtures/cases.json`, and a callable `run(case, sleep=...)`. Fixtures are a nonempty JSON list of unique `{"name": "case-name", "input": {...}}` objects. A sibling `../modern/batch.py` is optional. Without fixtures or a recognizable top-level synchronous `run(case, sleep=...)`, extraction still writes every static artifact, dual-run says NOT RUN, generated characterization skips with NOT RUN, and verification is INCONCLUSIVE with exit 0 by default. Multiple runnable slices must be extracted separately.
+
+The static check uses the last top-level `run` definition. It rejects extra required arguments before import for undecorated functions. Decorators can supply arguments, so the harness tries the actual call. A call rejected before entering the function is BLOCKED. Exceptions raised inside Python code remain observations, including a missing-argument error raised when a wrapper forwards `*args, **kwargs` to another function.
 
 Extraction success and verification are separate:
 
@@ -114,7 +116,7 @@ No interpreter executable path is stored. This is bounded provenance, not an
 attestation or complete environment lock: imported target dependencies, external
 resources, and transient changes between reads are not fingerprinted or isolated.
 The runtime target is compiled from current source bytes to avoid stale `.pyc`
-observations; imported helpers retain normal Python import behavior.
+observations. Each worker gives imported source helpers a fresh bytecode cache and disables cache writes.
 
 To move a pack and its source independently, provide the new **repository/source
 root**, not the legacy module directory (unless that was the non-Git source root):

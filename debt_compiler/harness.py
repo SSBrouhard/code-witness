@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from typing import Literal, Protocol
 
 from .invariants import check
@@ -38,6 +39,10 @@ def worker(module, case):
         try:
             observation["result"] = target.run(case, sleep=lambda seconds: sleeps.append(seconds))
         except Exception as exc:
+            # A rejected call has no target frame. Inspecting the signature instead
+            # can follow a decorator or evaluate annotations the call never needs.
+            if isinstance(exc, TypeError) and exc.__traceback__.tb_next is None:
+                raise
             observation["exception"] = {"type": type(exc).__name__, "message": str(exc)}
     observation.update(stdout=stdout.getvalue(), stderr=stderr.getvalue(), sleeps=sleeps)
     return observation
@@ -59,12 +64,19 @@ def run_case(module, case, timeout=5):
 
 def has_entrypoint(path):
     """Recognize the synchronous top-level protocol without importing foreign code."""
-    for node in ast.parse(path.read_text()).body:
+    for node in reversed(ast.parse(path.read_text()).body):
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "run":
+            return False
         if isinstance(node, ast.FunctionDef) and node.name == "run":
             args = node.args
             positional = args.posonlyargs + args.args
             keyword_names = {arg.arg for arg in args.args + args.kwonlyargs}
-            return bool(positional and positional[0].arg == "case" and "sleep" in keyword_names)
+            if not positional or positional[0].arg != "case" or "sleep" not in keyword_names:
+                return False
+            required = positional[1:len(positional) - len(args.defaults)]
+            required += [arg for arg, default in zip(args.kwonlyargs, args.kw_defaults) if default is None]
+            # A decorator may supply additional arguments at call time.
+            return bool(node.decorator_list) or all(arg.arg == "sleep" for arg in required)
     return False
 
 
@@ -211,4 +223,9 @@ if __name__ == "__main__":
 if __name__ == "__main__":
     if len(sys.argv) != 3 or sys.argv[1] != "--worker":
         raise SystemExit("Internal worker: --worker MODULE")
-    print(json.dumps(worker(sys.argv[2], json.load(sys.stdin)), allow_nan=False))
+    # -B alone still reads cached imports. Give target helpers an empty cache
+    # so same-size edits within one timestamp tick cannot replay stale code.
+    with tempfile.TemporaryDirectory() as cache:
+        sys.pycache_prefix = cache
+        sys.dont_write_bytecode = True
+        print(json.dumps(worker(sys.argv[2], json.load(sys.stdin)), allow_nan=False))

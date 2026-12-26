@@ -66,6 +66,26 @@ class ReliabilityTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main(["diff", str(old), str(new)]), 1)
 
+    def test_imported_helpers_ignore_stale_bytecode_in_extraction_and_replay(self):
+        self.modules("from helper import value\n    return value")
+        for target in ("legacy", "modern"):
+            helper = self.source / target / "helper.py"
+            helper.write_text('value = "A"\n')
+            py_compile.compile(str(helper), doraise=True,
+                               invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+        old, summary = self.pack("before", require_runtime=True)
+        self.assertEqual(summary["verification"]["status"], "PASS")
+        helper = self.source / "modern/helper.py"
+        stamp = helper.stat().st_mtime_ns
+        helper.write_text('value = "B"\n')
+        os.utime(helper, ns=(stamp, stamp))
+        _, summary = self.pack("after", require_runtime=True)
+        self.assertEqual(summary["verification"]["status"], "FAIL")
+        replay = subprocess.run([sys.executable, str(old / "tests/test_characterization.py")],
+                                capture_output=True, text=True)
+        self.assertEqual(replay.returncode, 1)
+        self.assertIn("modern", replay.stderr)
+
     def test_every_observable_and_fixture_input_is_compared(self):
         old, _ = self.pack("old")
         new = self.root / "new"
@@ -154,6 +174,75 @@ class ReliabilityTests(unittest.TestCase):
         replay = subprocess.run([sys.executable, str(pack / "tests/test_characterization.py")], capture_output=True, text=True)
         self.assertNotEqual(replay.returncode, 0)
         self.assertNotIn("skipped=", replay.stderr)
+
+    def test_incompatible_run_signatures_cannot_pass_as_matching_exceptions(self):
+        for target in ("legacy", "modern"):
+            (self.source / target / "batch.py").write_text(
+                f'def run(case, extra, *, sleep):\n    return "{target}"\n'
+            )
+        _, summary = self.pack("incompatible", require_runtime=True)
+        self.assertEqual(summary["verification"]["status"], "BLOCKED")
+        self.assertEqual(summary["verification"]["completed_cases"], 0)
+        self.assertEqual(summary["exit_code"], 2)
+
+        self.modules('raise TypeError("bad input")')
+        pack, summary = self.pack("raised", require_runtime=True)
+        self.assertEqual(summary["verification"]["status"], "PASS")
+        rows = json.loads((pack / "tests/observations.json").read_text())["rows"]
+        self.assertEqual(rows[0]["legacy"]["exception"], {"type": "TypeError", "message": "bad input"})
+
+    def assert_runtime_result(self, source, expected):
+        for target in ("legacy", "modern"):
+            (self.source / target / "batch.py").write_text(source)
+        pack, summary = self.pack(require_runtime=True)
+        self.assertEqual(summary["verification"]["status"], "PASS")
+        self.assertEqual(summary["verification"]["completed_cases"], 1)
+        rows = json.loads((pack / "tests/observations.json").read_text())["rows"]
+        self.assertEqual(rows[0]["legacy"]["result"], expected)
+
+    def test_decorated_run_can_supply_a_required_argument(self):
+        self.assert_runtime_result(
+            "from functools import wraps\n"
+            "def inject(fn):\n"
+            "    @wraps(fn)\n"
+            "    def wrapped(case, *, sleep):\n"
+            "        return fn(case, 7, sleep=sleep)\n"
+            "    return wrapped\n"
+            "@inject\n"
+            "def run(case, extra, *, sleep):\n"
+            "    return extra\n", 7)
+
+    @unittest.skipUnless(sys.version_info >= (3, 14), "requires deferred annotations")
+    def test_deferred_annotations_need_no_runtime_import(self):
+        self.assert_runtime_result(
+            "from typing import TYPE_CHECKING\n"
+            "if TYPE_CHECKING:\n"
+            "    from collections.abc import Mapping\n"
+            "def run(case: Mapping, sleep):\n"
+            "    return 8\n", 8)
+
+    def test_last_run_definition_takes_precedence(self):
+        self.assert_runtime_result(
+            "def run(case, extra, sleep):\n    return extra\n"
+            "def run(case, sleep):\n    return 9\n", 9)
+
+    def test_missing_required_arguments_are_rejected_before_import(self):
+        for args in ("case, extra, *, sleep", "case, sleep, *, extra"):
+            with self.subTest(args=args):
+                module = self.source / "legacy/batch.py"
+                module.write_text("from pathlib import Path\nPath(__file__).with_suffix('.ran').touch()\n"
+                                  f"def run({args}):\n    return 1\n")
+                _, summary = self.pack("static")
+                self.assertEqual(summary["verification"]["status"], "INCONCLUSIVE")
+                self.assertFalse(module.with_suffix(".ran").exists())
+
+    def test_runtime_rebinding_to_an_incompatible_callable_is_blocked(self):
+        (self.source / "modern/batch.py").write_text(
+            "def run(case, sleep):\n    return 1\nrun = lambda case, extra, sleep: 2\n"
+        )
+        _, summary = self.pack(require_runtime=True)
+        self.assertEqual(summary["verification"]["status"], "BLOCKED")
+        self.assertEqual(summary["exit_code"], 2)
 
     def test_mismatch_and_harness_failure_are_distinct(self):
         (self.source / "modern/batch.py").write_text('def run(case, sleep):\n    return "B"\n')
